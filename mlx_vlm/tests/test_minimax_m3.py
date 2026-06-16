@@ -10,40 +10,29 @@ from transformers import BaseImageProcessor
 import mlx_vlm.models.minimax_m3_vl.language as minimax_language
 import mlx_vlm.utils as utils
 from mlx_vlm.generate.ar import _make_cache
-from mlx_vlm.generate.dispatch import (
-    _drop_unused_multimodal_inputs,
-    _trim_prompt_cache_entry_to,
-)
-from mlx_vlm.models.minimax_m3_vl.config import ModelConfig, TextConfig, VisionConfig
-from mlx_vlm.models.minimax_m3_vl.language import (
-    LanguageModel,
-    MiniMaxAttention,
-    MiniMaxM3BatchKVCache,
-    MiniMaxM3KVCache,
-    MiniMaxMLP,
-    MiniMaxPackedSwitchGLU,
-    MiniMaxSparseMoeBlock,
-    MiniMaxSwiGLUOAI,
-    _swiglu_oai,
-)
+from mlx_vlm.generate.dispatch import (_drop_unused_multimodal_inputs,
+                                       _trim_prompt_cache_entry_to)
+from mlx_vlm.models.minimax_m3_vl.config import (ModelConfig, TextConfig,
+                                                 VisionConfig)
+from mlx_vlm.models.minimax_m3_vl.language import (LanguageModel,
+                                                   MiniMaxAttention,
+                                                   MiniMaxM3BatchKVCache,
+                                                   MiniMaxM3KVCache,
+                                                   MiniMaxMLP,
+                                                   MiniMaxPackedSwitchGLU,
+                                                   MiniMaxSparseMoeBlock,
+                                                   MiniMaxSwiGLUOAI,
+                                                   _swiglu_oai)
 from mlx_vlm.models.minimax_m3_vl.minimax_m3_vl import Model
 from mlx_vlm.models.minimax_m3_vl.processing_minimax_m3_vl import (
-    MiniMaxM3VLImageProcessor,
-    MiniMaxM3VLProcessor,
-    MiniMaxM3VLVideoProcessor,
-)
-from mlx_vlm.models.minimax_m3_vl.vision import (
-    MiniMaxVisionTransformer,
-    _apply_vision_rope,
-)
+    MiniMaxM3VLImageProcessor, MiniMaxM3VLProcessor, MiniMaxM3VLVideoProcessor)
+from mlx_vlm.models.minimax_m3_vl.vision import (MiniMaxVisionTransformer,
+                                                 _apply_vision_rope)
 from mlx_vlm.prompt_utils import apply_chat_template
 from mlx_vlm.speculative.eagle3 import _eagle3_verify_target
-from mlx_vlm.utils import (
-    _minimax_m3_frame_indices,
-    _patch_minimax_m3_resize_processor,
-    _video_metadata_from_array,
-    prepare_inputs,
-)
+from mlx_vlm.utils import (_minimax_m3_frame_indices,
+                           _patch_minimax_m3_resize_processor,
+                           _video_metadata_from_array, prepare_inputs)
 from mlx_vlm.video_generate import _video_inputs_to_generation_args
 
 
@@ -133,7 +122,9 @@ def test_minimax_m3_packed_switch_glu_matches_routed_plus_shared_mlp():
     )
 
     def values(shape, offset):
-        return (mx.arange(math.prod(shape), dtype=mx.float32).reshape(shape) + offset) / 50
+        return (
+            mx.arange(math.prod(shape), dtype=mx.float32).reshape(shape) + offset
+        ) / 50
 
     split.gate_proj.weight = values((num_experts, intermediate_size, hidden_size), 1)
     split.up_proj.weight = values((num_experts, intermediate_size, hidden_size), 17)
@@ -694,7 +685,8 @@ def test_minimax_m3_config_preserves_top_level_checkpoint_metadata():
 
 
 def test_minimax_m3_text_config_preserves_top_level_causal_lm_fields():
-    from mlx_vlm.models.minimax_m3 import ModelConfig as TextOnlyMiniMaxM3Config
+    from mlx_vlm.models.minimax_m3 import \
+        ModelConfig as TextOnlyMiniMaxM3Config
 
     config = TextOnlyMiniMaxM3Config.from_dict(
         {
@@ -717,7 +709,8 @@ def test_minimax_m3_text_config_preserves_top_level_causal_lm_fields():
 
 
 def test_minimax_m3_text_config_sanitizes_quantization_keys():
-    from mlx_vlm.models.minimax_m3 import ModelConfig as TextOnlyMiniMaxM3Config
+    from mlx_vlm.models.minimax_m3 import \
+        ModelConfig as TextOnlyMiniMaxM3Config
 
     quantization = {
         "bits": 4,
@@ -752,7 +745,8 @@ def test_minimax_m3_text_config_sanitizes_quantization_keys():
 
 def test_minimax_m3_text_model_sanitize_maps_causal_lm_checkpoint_keys():
     from mlx_vlm.models.minimax_m3 import Model as TextOnlyMiniMaxM3Model
-    from mlx_vlm.models.minimax_m3 import ModelConfig as TextOnlyMiniMaxM3Config
+    from mlx_vlm.models.minimax_m3 import \
+        ModelConfig as TextOnlyMiniMaxM3Config
 
     config = TextOnlyMiniMaxM3Config(
         hidden_size=8,
@@ -807,7 +801,8 @@ def test_minimax_m3_text_model_sanitize_maps_causal_lm_checkpoint_keys():
 
 def test_minimax_m3_text_model_sanitize_packs_hf_shared_expert_layout():
     from mlx_vlm.models.minimax_m3 import Model as TextOnlyMiniMaxM3Model
-    from mlx_vlm.models.minimax_m3 import ModelConfig as TextOnlyMiniMaxM3Config
+    from mlx_vlm.models.minimax_m3 import \
+        ModelConfig as TextOnlyMiniMaxM3Config
 
     config = TextOnlyMiniMaxM3Config(
         hidden_size=8,
@@ -1610,10 +1605,11 @@ class _MiniMaxFakeTokenizer:
         encoded = [self._encode(prompt) for prompt in text]
         max_len = max(len(ids) for ids in encoded)
         if padding:
-            encoded = [ids + [self.pad_token_id] * (max_len - len(ids)) for ids in encoded]
+            encoded = [
+                ids + [self.pad_token_id] * (max_len - len(ids)) for ids in encoded
+            ]
         attention_mask = [
-            [0 if token == self.pad_token_id else 1 for token in ids]
-            for ids in encoded
+            [0 if token == self.pad_token_id else 1 for token in ids] for ids in encoded
         ]
         return {"input_ids": encoded, "attention_mask": attention_mask}
 
@@ -1698,7 +1694,9 @@ def test_minimax_m3_processor_expands_video_tokens_with_timestamps():
         + MiniMaxM3VLProcessor.VIDEO_TOKEN
         + MiniMaxM3VLProcessor.VISION_END_TOKEN
     )
-    expected_text = f"]<]0.0 seconds[>[{frame_chunk}]<]1.0 seconds[>[{frame_chunk}Describe."
+    expected_text = (
+        f"]<]0.0 seconds[>[{frame_chunk}]<]1.0 seconds[>[{frame_chunk}Describe."
+    )
     assert processor.tokenizer.seen_text == [expected_text]
     assert outputs["pixel_values_videos"].shape == (8, 24)
     assert outputs["video_grid_thw"].tolist() == [[2, 2, 2]]
@@ -2162,9 +2160,7 @@ def test_minimax_m3_kv_cache_merge_returns_batch_cache():
             mx.ones((1, 1, 3, 4), dtype=mx.float32) * offset,
             mx.ones((1, 1, 3, 5), dtype=mx.float32) * offset,
         )
-        cache.update_index_and_fetch(
-            mx.ones((1, 2, 3, 4), dtype=mx.float32) * offset
-        )
+        cache.update_index_and_fetch(mx.ones((1, 2, 3, 4), dtype=mx.float32) * offset)
         caches.append(cache)
 
     merged = MiniMaxM3KVCache.merge(caches)

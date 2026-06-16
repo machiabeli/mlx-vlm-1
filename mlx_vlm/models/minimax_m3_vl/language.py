@@ -3,16 +3,14 @@ from typing import Any, List, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx.nn.layers.distributed import shard_inplace, shard_linear, sum_gradients
+from mlx.nn.layers.distributed import (shard_inplace, shard_linear,
+                                       sum_gradients)
 from mlx_lm.models.cache import BatchKVCache, dynamic_roll
 from mlx_lm.models.rope_utils import initialize_rope
 from mlx_lm.models.switch_layers import SwitchGLU, SwitchLinear
 
-from ..base import (
-    LanguageModelOutput,
-    create_attention_mask,
-    scaled_dot_product_attention,
-)
+from ..base import (LanguageModelOutput, create_attention_mask,
+                    scaled_dot_product_attention)
 from ..cache import KVCache
 from .config import ModelConfig, TextConfig
 
@@ -1097,9 +1095,7 @@ class MiniMaxAttention(nn.Module):
                 positions.dtype
             )
             valid = (
-                valid
-                & (positions < total_len)
-                & (positions <= qpos[:, None, :, None])
+                valid & (positions < total_len) & (positions <= qpos[:, None, :, None])
             )
             positions = mx.where(
                 valid, positions, mx.array(total_len, dtype=positions.dtype)
@@ -1450,9 +1446,7 @@ class LanguageModel(nn.Module):
 
         if attention_mask is not None:
             seen_token = mx.cumsum(attention_mask.astype(mx.int32), axis=-1) > 0
-            left_padding = seq_length - mx.sum(
-                seen_token.astype(mx.int32), axis=-1
-            )
+            left_padding = seq_length - mx.sum(seen_token.astype(mx.int32), axis=-1)
             positions = positions - left_padding.astype(positions.dtype)[:, None]
 
         rope_deltas = mx.zeros((batch_size, 1), dtype=positions.dtype)
@@ -1537,10 +1531,7 @@ class LanguageModel(nn.Module):
         ):
             mask = attention_mask
 
-        if (
-            position_ids is None
-            and inputs.shape[0] > 1
-        ):
+        if position_ids is None and inputs.shape[0] > 1:
             first_cache = self._first_cache(cache)
             cache_offset = 0
             cache_offsets = None

@@ -5,16 +5,11 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ..base import InputEmbeddingsFeatures, LanguageModelOutput
-from ..minimax_m3_vl.config import (
-    TextConfig,
-    _config_kwargs,
-    _sanitize_quantization_config,
-)
+from ..minimax_m3_vl.config import (TextConfig, _config_kwargs,
+                                    _sanitize_quantization_config)
 from ..minimax_m3_vl.language import LanguageModel
-from ..minimax_m3_vl.minimax_m3_vl import (
-    _pack_uint8_weight,
-    _sanitize_moe_weights,
-)
+from ..minimax_m3_vl.minimax_m3_vl import (_pack_uint8_weight,
+                                           _sanitize_moe_weights)
 
 
 @dataclass
