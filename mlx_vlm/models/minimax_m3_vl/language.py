@@ -166,6 +166,83 @@ def _build_sparse_causal_mask_compiled(
 
 
 @partial(mx.compile, shapeless=True)
+def _msa_decode_blockscores_compiled(
+    block_scores: mx.array,
+    init_mask: mx.array,
+    local_mask: mx.array,
+):
+    # Fused decode-time selection tail for the non-explicit (greedy) path.
+    # block_scores: (B, 1, 1, num_blocks) — the caller already did the block reduction
+    # (max/logsumexp over block_size) and the head max(keepdims). Those reductions are
+    # kept eager on purpose: their reduced axes (block_size, then the index-head count)
+    # are baked by mx.compile's first shapeless trace, and the test suite traces this
+    # module-level fn with several different head counts, so folding the head reduction
+    # in here would reuse a stale trace (a known shapeless limitation, same reason the
+    # prefill builder keeps shape arithmetic at module scope). What remains here is the
+    # shapeless-safe elementwise tail whose only varying dim is num_blocks: NaN guard ->
+    # init force (1e30) -> local force (1e29). Mirrors the eager logic byte-for-byte.
+    # init_mask / local_mask are precomputed bool masks broadcast over num_blocks
+    # (already AND-ed with validity by the caller).
+    neg = mx.array(-float("inf"), dtype=mx.float32)
+    selected_scores = mx.where(block_scores == block_scores, block_scores, neg)
+    selected_scores = mx.where(
+        init_mask,
+        mx.array(1e30, dtype=selected_scores.dtype),
+        selected_scores,
+    )
+    selected_scores = mx.where(
+        local_mask,
+        mx.array(1e29, dtype=selected_scores.dtype),
+        selected_scores,
+    )
+    return selected_scores
+
+
+@partial(mx.compile, shapeless=True)
+def _msa_decode_gather_compiled(
+    topk_idx: mx.array,
+    keys: mx.array,
+    values: mx.array,
+    block_offsets: mx.array,
+    total_len: mx.array,
+    block_size: int,
+    index_heads: int,
+    K: int,
+    repeat: int,
+    topk_count: int,
+    head_dim: int,
+):
+    # Fused decode-time gather for the topk_all_valid fast path of
+    # MiniMaxAttention._sparse_decode_attention. EVERY reshape/broadcast target dim here
+    # comes from a static (int) arg — block_size, index_heads, K, repeat, topk_count,
+    # head_dim — never from a varying array shape. mx.compile caches one trace per
+    # distinct static-arg tuple, so each fixed model config gets its own stable trace
+    # while the only thing that varies across decode steps (`total_len`, passed as a 0-d
+    # array, and the KV total_len axis) flows safely through the gather. Mirrors the
+    # eager fast path exactly: positions = topk_idx*block + offsets -> reshape ->
+    # (broadcast if index_heads==1) -> valid = positions < total_len -> clamp ->
+    # gather keys/values -> repeat mask.
+    B = topk_idx.shape[0]
+    L = topk_idx.shape[2]
+    selected_len = topk_count * block_size
+
+    positions = topk_idx[..., None] * block_size + block_offsets
+    positions = positions.reshape(B, index_heads, L, selected_len)
+    if index_heads == 1 and K != 1:
+        positions = mx.broadcast_to(positions, (B, K, L, selected_len))
+
+    valid = positions < total_len
+    positions = mx.minimum(positions, total_len - 1)
+
+    gather_idx = positions[:, :, 0, :, None]
+    gather_idx = mx.broadcast_to(gather_idx, (B, K, selected_len, head_dim))
+    compact_keys = mx.take_along_axis(keys, gather_idx, axis=2)
+    compact_values = mx.take_along_axis(values, gather_idx, axis=2)
+    compact_mask = mx.repeat(valid, repeat, axis=1)
+    return compact_keys, compact_values, compact_mask
+
+
+@partial(mx.compile, shapeless=True)
 def _swiglu_oai(
     x_linear,
     x_glu,
@@ -871,51 +948,72 @@ class MiniMaxAttention(nn.Module):
             scores = mx.concatenate([scores, pad_values], axis=-1)
 
         scores = scores.reshape(B, H_idx, L, num_blocks, block_size)
-        if self.sparse_score_type == "lse":
-            block_scores = mx.logsumexp(scores, axis=-1)
-        else:
-            block_scores = mx.max(scores, axis=-1)
-        block_scores = mx.max(block_scores, axis=1, keepdims=True)
-        selected_scores = mx.where(block_scores == block_scores, block_scores, neg)
-
         blocks = mx.arange(num_blocks)
+
         if explicit_positions:
+            if self.sparse_score_type == "lse":
+                block_scores = mx.logsumexp(scores, axis=-1)
+            else:
+                block_scores = mx.max(scores, axis=-1)
+            block_scores = mx.max(block_scores, axis=1, keepdims=True)
+            selected_scores = mx.where(block_scores == block_scores, block_scores, neg)
+
             cur_block = qpos // block_size
             valid_blocks = blocks[None, None, None, :] <= cur_block[:, None, :, None]
             selected_scores = mx.where(valid_blocks, selected_scores, neg)
-        else:
-            valid_blocks = None
 
-        if self.sparse_init_blocks > 0:
-            init_blocks = blocks < self.sparse_init_blocks
-            if valid_blocks is not None:
-                init_blocks = init_blocks[None, None, None, :] & valid_blocks
-            else:
-                init_blocks = init_blocks[None, None, None, :]
-            selected_scores = mx.where(
-                init_blocks,
-                mx.array(1e30, dtype=selected_scores.dtype),
-                selected_scores,
-            )
+            if self.sparse_init_blocks > 0:
+                init_blocks = (
+                    blocks < self.sparse_init_blocks
+                )[None, None, None, :] & valid_blocks
+                selected_scores = mx.where(
+                    init_blocks,
+                    mx.array(1e30, dtype=selected_scores.dtype),
+                    selected_scores,
+                )
 
-        if self.sparse_local_blocks > 0:
-            if explicit_positions:
+            if self.sparse_local_blocks > 0:
                 cur_block = qpos // block_size
                 local_start = mx.maximum(cur_block - self.sparse_local_blocks + 1, 0)
                 local_blocks = (
                     blocks[None, None, None, :] >= local_start[:, None, :, None]
                 ) & (blocks[None, None, None, :] <= cur_block[:, None, :, None])
-                if valid_blocks is not None:
-                    local_blocks = local_blocks & valid_blocks
+                local_blocks = local_blocks & valid_blocks
+                selected_scores = mx.where(
+                    local_blocks,
+                    mx.array(1e29, dtype=selected_scores.dtype),
+                    selected_scores,
+                )
+        else:
+            valid_blocks = None
+            # Reductions kept eager (their reduced axes are baked by the first shapeless
+            # trace; the suite uses several head counts). The fused tail below only sees
+            # the (B, 1, 1, num_blocks) reduced scores, whose sole varying dim is
+            # num_blocks — shapeless-safe and stable as context grows.
+            if self.sparse_score_type == "lse":
+                block_scores = mx.logsumexp(scores, axis=-1)
             else:
+                block_scores = mx.max(scores, axis=-1)
+            block_scores = mx.max(block_scores, axis=1, keepdims=True)
+            # Precompute init/local block masks (broadcast over num_blocks). An all-False
+            # mask makes the corresponding mx.where inside the compiled tail a numeric
+            # no-op, i.e. identical to the eager "if blocks > 0" skip. Shape (1,1,1,nb).
+            if self.sparse_init_blocks > 0:
+                init_mask = (blocks < self.sparse_init_blocks)[None, None, None, :]
+            else:
+                init_mask = mx.zeros((1, 1, 1, num_blocks), dtype=mx.bool_)
+            if self.sparse_local_blocks > 0:
                 cur_block = q_start // block_size
                 local_start = max(cur_block - self.sparse_local_blocks + 1, 0)
-                local_blocks = (blocks >= local_start) & (blocks <= cur_block)
-                local_blocks = local_blocks[None, None, None, :]
-            selected_scores = mx.where(
-                local_blocks,
-                mx.array(1e29, dtype=selected_scores.dtype),
-                selected_scores,
+                local_mask = ((blocks >= local_start) & (blocks <= cur_block))[
+                    None, None, None, :
+                ]
+            else:
+                local_mask = mx.zeros((1, 1, 1, num_blocks), dtype=mx.bool_)
+            selected_scores = _msa_decode_blockscores_compiled(
+                block_scores,
+                init_mask,
+                local_mask,
             )
 
         k_eff = min(self.sparse_topk_blocks, num_blocks)
@@ -1074,37 +1172,61 @@ class MiniMaxAttention(nn.Module):
             return None
 
         block_offsets = self._sparse_block_offsets(topk_idx.dtype)
+
+        if topk_all_valid and q_positions is None and q_start + L == total_len:
+            # Fast path: fuse positions -> gather K/V -> mask into one compiled kernel.
+            # selected_len is constant across decode steps, so only total_len varies;
+            # pass it as a 0-d array so it is not baked into the shapeless trace. sdpa
+            # stays eager (already a fused flash kernel). Numerically identical to the
+            # eager fast path below.
+            repeat = H // K
+            compact_keys, compact_values, compact_mask = _msa_decode_gather_compiled(
+                topk_idx,
+                keys,
+                values,
+                block_offsets,
+                mx.array(total_len, dtype=topk_idx.dtype),
+                self.sparse_block_size,
+                index_heads,
+                K,
+                repeat,
+                topk_idx.shape[-1],
+                D,
+            )
+            return scaled_dot_product_attention(
+                queries,
+                compact_keys,
+                compact_values,
+                cache=None,
+                scale=self.scale,
+                mask=compact_mask,
+            )
+
+        # General path (explicit query positions or non-terminal q_start): kept eager —
+        # it has per-step position-dependent masking that does not fuse cleanly.
         positions = topk_idx[..., None] * self.sparse_block_size + block_offsets
         positions = positions.reshape(B, index_heads, L, selected_len)
         if index_heads == 1 and K != 1:
             positions = mx.broadcast_to(positions, (B, K, L, selected_len))
 
-        if topk_all_valid and q_positions is None and q_start + L == total_len:
-            valid = positions < total_len
-            positions = mx.minimum(
-                positions, mx.array(total_len - 1, dtype=positions.dtype)
-            )
-        else:
-            valid = mx.broadcast_to(
-                topk_valid[..., None],
-                topk_idx.shape + (self.sparse_block_size,),
-            )
-            valid = valid.reshape(B, index_heads, L, selected_len)
-            if index_heads == 1 and K != 1:
-                valid = mx.broadcast_to(valid, (B, K, L, selected_len))
-            qpos = self._sparse_query_positions(B, L, q_start, q_positions).astype(
-                positions.dtype
-            )
-            valid = (
-                valid & (positions < total_len) & (positions <= qpos[:, None, :, None])
-            )
-            positions = mx.where(
-                valid, positions, mx.array(total_len, dtype=positions.dtype)
-            )
-            valid = positions < total_len
-            positions = mx.minimum(
-                positions, mx.array(total_len - 1, dtype=positions.dtype)
-            )
+        valid = mx.broadcast_to(
+            topk_valid[..., None],
+            topk_idx.shape + (self.sparse_block_size,),
+        )
+        valid = valid.reshape(B, index_heads, L, selected_len)
+        if index_heads == 1 and K != 1:
+            valid = mx.broadcast_to(valid, (B, K, L, selected_len))
+        qpos = self._sparse_query_positions(B, L, q_start, q_positions).astype(
+            positions.dtype
+        )
+        valid = valid & (positions < total_len) & (positions <= qpos[:, None, :, None])
+        positions = mx.where(
+            valid, positions, mx.array(total_len, dtype=positions.dtype)
+        )
+        valid = positions < total_len
+        positions = mx.minimum(
+            positions, mx.array(total_len - 1, dtype=positions.dtype)
+        )
 
         gather_idx = positions[:, :, 0, :, None]
         gather_idx = mx.broadcast_to(gather_idx, (B, K, selected_len, D))
