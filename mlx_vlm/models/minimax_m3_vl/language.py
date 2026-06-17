@@ -17,6 +17,37 @@ from .config import ModelConfig, TextConfig
 
 _MSA_SPARSE_DECODE_DEFAULT_MAX_DENSITY = 0.5
 
+# Block-skip flash-decode Metal kernel (long-context fix). Enabled by default;
+# set MSA_DECODE_KERNEL=0 to fall back to the gather+SDPA fast path (A/B benching).
+_MSA_DECODE_KERNEL_ENABLED = os.environ.get("MSA_DECODE_KERNEL", "1") != "0"
+
+
+def _try_msa_blockskip_flash_decode(
+    queries, keys, values, topk_idx, total_len, block_size, scale
+):
+    """Run the block-skip flash-decode kernel; return None to fall back.
+
+    Supported contract: B==1, L==1, head_dim<=1024, index_heads in {1, K}. The
+    kernel reads selected blocks straight from the full KV cache by block id, so
+    no gather and no O(total_len) traversal. Output: [1, H, 1, D] (queries.dtype).
+    """
+    try:
+        B, H, L, D = queries.shape
+        _, K, T, _ = keys.shape
+        index_heads = topk_idx.shape[1]
+        if B != 1 or L != 1 or D > 1024 or H % K != 0:
+            return None
+        if index_heads not in (1, K):
+            return None
+        from .msa_decode_kernel import msa_blockskip_flash_decode
+
+        return msa_blockskip_flash_decode(
+            queries, keys, values, topk_idx, total_len,
+            block_size=block_size, scale=scale,
+        )
+    except Exception:
+        return None
+
 
 def _is_bool_mask(mask: mx.array) -> bool:
     return mask.dtype == mx.bool_
@@ -1174,7 +1205,19 @@ class MiniMaxAttention(nn.Module):
         block_offsets = self._sparse_block_offsets(topk_idx.dtype)
 
         if topk_all_valid and q_positions is None and q_start + L == total_len:
-            # Fast path: fuse positions -> gather K/V -> mask into one compiled kernel.
+            # Block-skip flash-decode kernel (the long-context fix): read ONLY the
+            # selected blocks' K/V directly from the cache by block index -> O(topk*
+            # block_size) bandwidth instead of the gather's O(total_len). Numerically
+            # identical to the gather+SDPA fast path (parity-gated). Falls back to the
+            # gather path on any unsupported shape or if disabled via MSA_DECODE_KERNEL=0.
+            if _MSA_DECODE_KERNEL_ENABLED:
+                kout = _try_msa_blockskip_flash_decode(
+                    queries, keys, values, topk_idx, total_len, self.sparse_block_size,
+                    self.scale,
+                )
+                if kout is not None:
+                    return kout
+            # Fallback: fuse positions -> gather K/V -> mask into one compiled kernel.
             # selected_len is constant across decode steps, so only total_len varies;
             # pass it as a 0-d array so it is not baked into the shapeless trace. sdpa
             # stays eager (already a fused flash kernel). Numerically identical to the

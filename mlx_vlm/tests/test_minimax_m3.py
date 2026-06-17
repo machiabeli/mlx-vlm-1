@@ -2837,6 +2837,12 @@ def test_minimax_m3_decode_uses_compacted_sparse_kv(monkeypatch):
         return mx.zeros_like(queries)
 
     monkeypatch.setattr(minimax_language, "scaled_dot_product_attention", fake_sdpa)
+    # This test asserts the gather-compaction path feeds SDPA a compacted KV
+    # (length = selected blocks, not full context). The block-skip flash-decode
+    # kernel computes the same compacted attention but bypasses scaled_dot_product_
+    # attention entirely, so disable it here to exercise (and observe) the gather
+    # fast path. Kernel parity is covered by the dedicated parity tests below.
+    monkeypatch.setattr(minimax_language, "_MSA_DECODE_KERNEL_ENABLED", False)
 
     mx.eval(attention(mx.ones((1, 5, 4), dtype=mx.float32), cache=cache))
     mx.eval(attention(mx.ones((1, 1, 4), dtype=mx.float32), cache=cache))
