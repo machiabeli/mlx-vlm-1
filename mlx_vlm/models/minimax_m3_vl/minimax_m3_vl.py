@@ -1,3 +1,4 @@
+import os
 from typing import Optional
 
 import mlx.core as mx
@@ -39,6 +40,7 @@ def _sanitize_moe_weights(weights: dict, args):
     pack_shared = (
         args.n_shared_experts == 1
         and args.shared_intermediate_size == args.intermediate_size
+        and os.environ.get("MINIMAX_M3_PACK_SHARED", "1") != "0"
     )
 
     def expert_keys(prefix, name, suffix):

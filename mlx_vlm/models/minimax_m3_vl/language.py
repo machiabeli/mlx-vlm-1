@@ -1,3 +1,4 @@
+import os
 from functools import partial
 from typing import Any, List, Optional
 
@@ -1257,6 +1258,7 @@ class MiniMaxSparseMoeBlock(nn.Module):
         self.pack_shared_expert = (
             args.n_shared_experts == 1
             and args.shared_intermediate_size == args.intermediate_size
+            and os.environ.get("MINIMAX_M3_PACK_SHARED", "1") != "0"
         )
 
         self.gate = nn.Linear(args.hidden_size, args.num_local_experts, bias=False)
